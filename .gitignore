@@ -1,0 +1,29 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!.env.production.example
+
+# Server runtime data, uploads, logs, builds
+server/node_modules/
+server/dist/
+server/data/
+server/uploads/
+server/backups/
+*.db
+*.db-wal
+*.db-shm
+
+# Flutter build & tool caches
+client_flutter/.dart_tool/
+client_flutter/build/
+client_flutter/.flutter-plugins*
+client_flutter/linux/flutter/ephemeral/
+client_flutter/windows/flutter/ephemeral/
+client_flutter/macos/Flutter/ephemeral/
+
+# OS / IDE / Log files
+.DS_Store
+Thumbs.db
+*.log
+client_flutter/flutter_*.log

@@ -1,0 +1,44 @@
+services:
+  api:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: vinay-task-manager-api
+    restart: unless-stopped
+    env_file:
+      - ./server/.env.production
+    environment:
+      PORT: 4000
+      DB_PATH: /app/data/vinay_tasks.db
+      UPLOAD_DIR: /app/uploads
+    volumes:
+      - vinay_db_data:/app/data
+      - vinay_uploads:/app/uploads
+    expose:
+      - "4000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: vinay-task-manager-nginx
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      # Uncomment after placing TLS certs in ./deploy/certs:
+      # - "443:443"
+    volumes:
+      - ./deploy/nginx-docker.conf:/etc/nginx/conf.d/default.conf:ro
+      # Optional: mount Flutter Web build output (`flutter build web`) to serve UI from the same host:
+      # - ./client_flutter/build/web:/usr/share/nginx/html:ro
+      # - ./deploy/certs:/etc/nginx/certs:ro
+
+volumes:
+  vinay_db_data:
+  vinay_uploads:

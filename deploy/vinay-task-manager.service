@@ -1,0 +1,30 @@
+# systemd unit for bare-metal Node.js deployment (non-Docker).
+# Install:
+#   sudo useradd --system --home /opt/vinay-task-manager --shell /usr/sbin/nologin vinay || true
+#   sudo cp deploy/vinay-task-manager.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now vinay-task-manager
+
+[Unit]
+Description=Vinay Enterprises Task Manager API
+After=network.target
+
+[Service]
+Type=simple
+User=vinay
+Group=vinay
+WorkingDirectory=/opt/vinay-task-manager/server
+Environment=NODE_NO_WARNINGS=1
+EnvironmentFile=/opt/vinay-task-manager/server/.env.production
+ExecStart=/usr/bin/node /opt/vinay-task-manager/server/dist/index.js
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+# OS-level hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/vinay-task-manager/server/data /opt/vinay-task-manager/server/uploads /opt/vinay-task-manager/server/backups
+
+[Install]
+WantedBy=multi-user.target
