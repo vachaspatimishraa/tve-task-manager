@@ -2,7 +2,7 @@ import cors from 'cors';
 import express, { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
-import { DatabaseSync } from 'node:sqlite';
+import { DbClient } from './db/client.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { createAuditAndNotificationsRouter } from './routes/auditAndNotifications.js';
 import { createAuthRouter } from './routes/auth.js';
@@ -14,7 +14,7 @@ import { EmailService } from './services/emailService.js';
 import { OtpService } from './services/otpService.js';
 
 export interface AppOptions {
-  db: DatabaseSync;
+  db: DbClient;
   jwtSecret: string;
   otpService: OtpService;
   verifyGoogleIdToken: GoogleTokenVerifier;
@@ -50,8 +50,17 @@ export function createApp(options: AppOptions): express.Express {
   app.use(
     cors({
       origin: (origin, cb) => {
-        // Allow native mobile/desktop clients (no Origin header) and local/configured web origins.
-        if (!origin || corsOrigins.length === 0 || corsOrigins.includes(origin)) {
+        // Allow native mobile/desktop clients (no Origin header) and configured web origins.
+        // In non-production, allow local dev when CORS_ORIGINS is unset.
+        if (!origin) {
+          cb(null, true);
+          return;
+        }
+        if (corsOrigins.includes(origin)) {
+          cb(null, true);
+          return;
+        }
+        if (process.env.NODE_ENV !== 'production' && corsOrigins.length === 0) {
           cb(null, true);
           return;
         }
@@ -88,13 +97,13 @@ export function createApp(options: AppOptions): express.Express {
 
   const authenticate = createAuthMiddleware(db, jwtSecret);
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
     try {
-      db.prepare('SELECT 1 AS ok').get();
+      await db.queryOne('SELECT 1 AS ok');
       res.json({
         status: 'ok',
         company: 'Vinay Enterprises',
-        db: 'ok',
+        db: db.dialect,
         smtpConfigured: Boolean(emailService?.isConfigured),
         googleConfigured: Boolean(options.googleClientId),
         uptimeSeconds: Math.floor(process.uptime()),

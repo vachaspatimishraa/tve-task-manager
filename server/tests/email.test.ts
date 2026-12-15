@@ -60,8 +60,8 @@ describe('SMTP Email & Email-Only OTP Service', () => {
     } as unknown as Transporter;
 
     const db = openDatabase(':memory:');
-    initializeSchema(db);
-    seedDefaults(db);
+    await initializeSchema(db);
+    await seedDefaults(db);
 
     const emailService = new EmailService({ customTransporter: mockTransporter });
     const otpService = new OtpService(db, {

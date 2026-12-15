@@ -7,6 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Transporter } from 'nodemailer';
 import { after, before, describe, it } from 'node:test';
 import { createApp } from '../src/app.js';
+import { convertPlaceholdersToPostgres } from '../src/db/client.js';
 import { openDatabase } from '../src/db/connection.js';
 import { initializeSchema } from '../src/db/schema.js';
 import { seedDefaults } from '../src/db/seed.js';
@@ -23,8 +24,8 @@ describe('Security, Pagination & Concurrency Hardening', () => {
   before(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vinay-sec-test-'));
     db = openDatabase(path.join(tempDir, 'sec.db'));
-    initializeSchema(db);
-    seedDefaults(db, {
+    await initializeSchema(db);
+    await seedDefaults(db, {
       superAdminEmail: 'super@vinay.test',
       superAdminPhone: '+919999999999',
       superAdminPassword: 'DefaultPassword123',
@@ -94,6 +95,7 @@ describe('Security, Pagination & Concurrency Hardening', () => {
 
   after(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -244,9 +246,11 @@ describe('Security, Pagination & Concurrency Hardening', () => {
   });
 
   it('7. reports DB & SMTP readiness in /api/health, enables SQLite WAL+busy_timeout, and allows Super Admin SMTP check', async () => {
-    const busyRow = db.prepare('PRAGMA busy_timeout;').get() as { timeout?: number; busy_timeout?: number };
+    const busyRow = (await db.queryOne<{ timeout?: number; busy_timeout?: number }>(
+      'PRAGMA busy_timeout;',
+    ))!;
     assert.equal(busyRow.timeout ?? busyRow.busy_timeout, 5000);
-    const journalRow = db.prepare('PRAGMA journal_mode;').get() as { journal_mode: string };
+    const journalRow = (await db.queryOne<{ journal_mode: string }>('PRAGMA journal_mode;'))!;
     assert.equal(journalRow.journal_mode.toLowerCase(), 'wal');
 
     const healthRes = await fetch(`${baseUrl}/api/health`);
@@ -257,7 +261,7 @@ describe('Security, Pagination & Concurrency Hardening', () => {
       smtpConfigured: boolean;
     };
     assert.equal(healthJson.status, 'ok');
-    assert.equal(healthJson.db, 'ok');
+    assert.equal(healthJson.db, 'sqlite');
     assert.equal(healthJson.smtpConfigured, true);
 
     const smtpRes = await fetch(`${baseUrl}/api/auth/test-smtp`, {
@@ -272,5 +276,13 @@ describe('Security, Pagination & Concurrency Hardening', () => {
     const smtpJson = (await smtpRes.json()) as { ok: boolean; to: string };
     assert.equal(smtpJson.ok, true);
     assert.equal(smtpJson.to, 'infra@vinay.test');
+  });
+
+  it('8. translates ? placeholders to PostgreSQL $1..$n without touching string literals', () => {
+    const sql = "SELECT * FROM users WHERE email = ? AND note = 'is?ok' AND id = ?";
+    assert.equal(
+      convertPlaceholdersToPostgres(sql),
+      "SELECT * FROM users WHERE email = $1 AND note = 'is?ok' AND id = $2",
+    );
   });
 });

@@ -13,6 +13,7 @@ import { OtpService } from '../src/services/otpService.js';
 let server: http.Server;
 let baseUrl = '';
 let tempDir = '';
+let db: ReturnType<typeof openDatabase>;
 
 async function jsonReq<T = any>(
   route: string,
@@ -44,9 +45,9 @@ describe('Vinay Enterprises Task Manager Backend API', () => {
 
   before(async () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vinay-task-test-'));
-    const db = openDatabase(path.join(tempDir, 'test.db'));
-    initializeSchema(db);
-    seedDefaults(db, {
+    db = openDatabase(path.join(tempDir, 'test.db'));
+    await initializeSchema(db);
+    await seedDefaults(db, {
       superAdminEmail: 'super@vinay.test',
       superAdminPhone: '+919999999999',
       superAdminPassword: 'DefaultPassword123',
@@ -87,6 +88,7 @@ describe('Vinay Enterprises Task Manager Backend API', () => {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve())),
     );
+    await db.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 

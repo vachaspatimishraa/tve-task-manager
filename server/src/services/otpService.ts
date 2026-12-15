@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { DbClient } from '../db/client.js';
 import { OtpChannel, OtpPurpose } from '../types.js';
 import { nowIso } from '../utils/validators.js';
 import { EmailService } from './emailService.js';
@@ -39,7 +39,7 @@ function hashCode(code: string, salt: string): string {
 /** Email OTP generation, hashing, delivery, and verification. */
 export class OtpService {
   constructor(
-    private readonly db: DatabaseSync,
+    private readonly db: DbClient,
     private readonly options: OtpServiceOptions,
   ) {}
 
@@ -51,13 +51,16 @@ export class OtpService {
     enforceCooldown = false,
   ): Promise<IssuedOtpResult> {
     if (enforceCooldown && this.options.resendCooldownSeconds > 0) {
-      const latest = this.db
-        .prepare(`
+      const latest = await this.db.queryOne<{ created_at: string }>(
+        `
           SELECT created_at FROM otp_verifications
           WHERE user_id = ? AND purpose = ? AND channel = ?
           ORDER BY id DESC LIMIT 1
-        `)
-        .get(userId, purpose, channel) as { created_at: string } | undefined;
+        `,
+        userId,
+        purpose,
+        channel,
+      );
 
       if (latest) {
         const elapsedSeconds = (Date.now() - new Date(latest.created_at).getTime()) / 1000;
@@ -70,26 +73,38 @@ export class OtpService {
 
     // Invalidate any older unverified OTPs for the same user, purpose, and channel.
     const now = nowIso();
-    this.db
-      .prepare(`
+    await this.db.execute(
+      `
         UPDATE otp_verifications
         SET expires_at = ?
         WHERE user_id = ? AND purpose = ? AND channel = ? AND verified_at IS NULL
-      `)
-      .run(now, userId, purpose, channel);
+      `,
+      now,
+      userId,
+      purpose,
+      channel,
+    );
 
     const code = String(crypto.randomInt(100000, 1000000));
     const salt = crypto.randomBytes(16).toString('hex');
     const otpHash = hashCode(code, salt);
     const expiresAt = new Date(Date.now() + this.options.ttlMinutes * 60_000).toISOString();
 
-    this.db
-      .prepare(`
+    await this.db.execute(
+      `
         INSERT INTO otp_verifications (
           user_id, purpose, channel, target, otp_salt, otp_hash, expires_at, attempts, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-      `)
-      .run(userId, purpose, channel, target, salt, otpHash, expiresAt, now);
+      `,
+      userId,
+      purpose,
+      channel,
+      target,
+      salt,
+      otpHash,
+      expiresAt,
+      now,
+    );
 
     const useLiveSmtp = this.shouldUseLiveSmtp();
     await this.deliverOtp(channel, target, code, purpose, useLiveSmtp);
@@ -108,20 +123,23 @@ export class OtpService {
     return Boolean(this.options.emailService?.isConfigured);
   }
 
-  verifyOtp(userId: number, purpose: OtpPurpose, channel: OtpChannel, code: string): void {
+  async verifyOtp(userId: number, purpose: OtpPurpose, channel: OtpChannel, code: string): Promise<void> {
     const cleanCode = code.trim();
     if (!/^\d{6}$/.test(cleanCode)) {
       throw new OtpError(`Invalid ${channel} OTP format. Expected 6 digits.`, 400);
     }
 
-    const row = this.db
-      .prepare(`
+    const row = await this.db.queryOne<OtpRecord>(
+      `
         SELECT id, otp_salt, otp_hash, expires_at, attempts, verified_at, created_at
         FROM otp_verifications
         WHERE user_id = ? AND purpose = ? AND channel = ? AND verified_at IS NULL
         ORDER BY id DESC LIMIT 1
-      `)
-      .get(userId, purpose, channel) as OtpRecord | undefined;
+      `,
+      userId,
+      purpose,
+      channel,
+    );
 
     if (!row) {
       throw new OtpError(`No active ${channel} OTP found. Please request a new code.`, 400);
@@ -142,9 +160,10 @@ export class OtpService {
     );
 
     if (!matches) {
-      this.db
-        .prepare('UPDATE otp_verifications SET attempts = attempts + 1 WHERE id = ?')
-        .run(row.id);
+      await this.db.execute(
+        'UPDATE otp_verifications SET attempts = attempts + 1 WHERE id = ?',
+        row.id,
+      );
       const remaining = MAX_ATTEMPTS - (row.attempts + 1);
       throw new OtpError(
         remaining > 0
@@ -154,9 +173,7 @@ export class OtpService {
       );
     }
 
-    this.db
-      .prepare('UPDATE otp_verifications SET verified_at = ? WHERE id = ?')
-      .run(nowIso(), row.id);
+    await this.db.execute('UPDATE otp_verifications SET verified_at = ? WHERE id = ?', nowIso(), row.id);
   }
 
   private async deliverOtp(

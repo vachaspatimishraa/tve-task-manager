@@ -1,27 +1,25 @@
-import { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import fs from 'node:fs';
-import path from 'node:path';
+import {
+  PostgresDbClient,
+  SqliteDbClient,
+  type DatabaseSslMode,
+  type DbClient,
+} from './client.js';
 
-/** Opens a SQLite database connection with production PRAGMAs (foreign keys, WAL, busy timeout). */
-export function openDatabase(dbPath: string): DatabaseSync {
-  if (dbPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+export type { DbClient, DatabaseSslMode, ExecuteResult, SqlParam } from './client.js';
+export { PostgresDbClient, SqliteDbClient } from './client.js';
+
+/** Opens a PostgreSQL (Neon) pool when `databaseUrl` is set, otherwise SQLite. */
+export function createDbClient(options: {
+  databaseUrl?: string;
+  databaseSsl?: DatabaseSslMode;
+  dbPath?: string;
+}): DbClient {
+  if (options.databaseUrl) {
+    return PostgresDbClient.fromUrl(options.databaseUrl, options.databaseSsl ?? 'auto');
   }
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA busy_timeout = 5000;');
-  if (dbPath !== ':memory:') {
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA synchronous = NORMAL;');
-    db.exec('PRAGMA temp_store = MEMORY;');
-  }
-  return db;
+  return new SqliteDbClient(options.dbPath ?? ':memory:');
 }
 
-export function queryOne<T>(db: DatabaseSync, sql: string, ...params: SQLInputValue[]): T | undefined {
-  return db.prepare(sql).get(...params) as unknown as T | undefined;
-}
-
-export function queryAll<T>(db: DatabaseSync, sql: string, ...params: SQLInputValue[]): T[] {
-  return db.prepare(sql).all(...params) as unknown as T[];
+export function openDatabase(dbPath: string): SqliteDbClient {
+  return new SqliteDbClient(dbPath);
 }

@@ -1,7 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { Router } from 'express';
-import { DatabaseSync } from 'node:sqlite';
-import { queryOne } from '../db/connection.js';
+import { DbClient } from '../db/client.js';
 import {
   requirePasswordRotated,
   requireSuperAdmin,
@@ -21,7 +20,7 @@ import {
 } from '../utils/validators.js';
 
 export interface AuthRouterDeps {
-  db: DatabaseSync;
+  db: DbClient;
   jwtSecret: string;
   otpService: OtpService;
   verifyGoogleIdToken: GoogleTokenVerifier;
@@ -29,16 +28,14 @@ export interface AuthRouterDeps {
   emailService?: EmailService;
 }
 
-function findUserByIdentifier(db: DatabaseSync, identifier: string): UserRow | undefined {
+async function findUserByIdentifier(db: DbClient, identifier: string): Promise<UserRow | undefined> {
   const trimmed = identifier.trim();
   if (trimmed.includes('@')) {
-    return db
-      .prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE')
-      .get(normalizeEmail(trimmed)) as UserRow | undefined;
+    return db.queryOne<UserRow>('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', normalizeEmail(trimmed));
   }
   const phone = normalizePhone(trimmed);
   if (!phone) return undefined;
-  return db.prepare('SELECT * FROM users WHERE phone = ?').get(phone) as UserRow | undefined;
+  return db.queryOne<UserRow>('SELECT * FROM users WHERE phone = ?', phone);
 }
 
 /** Authentication routes (login, email OTP signup, Google Sign-In, password reset, SMTP check). */
@@ -73,12 +70,14 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
       }
 
       const email = normalizeEmail(rawEmail);
-      const existingByEmail = db
-        .prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE')
-        .get(email) as UserRow | undefined;
-      const existingByPhone = db
-        .prepare('SELECT * FROM users WHERE phone = ?')
-        .get(phone) as UserRow | undefined;
+      const existingByEmail = await db.queryOne<UserRow>(
+        'SELECT * FROM users WHERE LOWER(email) = LOWER(?)',
+        email,
+      );
+      const existingByPhone = await db.queryOne<UserRow>(
+        'SELECT * FROM users WHERE phone = ?',
+        phone,
+      );
 
       if (existingByEmail && existingByPhone && existingByEmail.id !== existingByPhone.id) {
         res.status(409).json({ error: 'Email and phone belong to different existing accounts.' });
@@ -98,29 +97,44 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
           return;
         }
         // Refresh incomplete self-registration details before re-sending Email OTP.
-        db.prepare(`
+        await db.execute(
+          `
           UPDATE users
           SET name = ?, phone = ?, department = ?, password_hash = ?, updated_at = ?
           WHERE id = ?
-        `).run(name, phone, department, passwordHash, now, existing.id);
+          `,
+          name,
+          phone,
+          department,
+          passwordHash,
+          now,
+          existing.id,
+        );
         userId = existing.id;
       } else {
-        const insertResult = db
-          .prepare(`
+        const insertResult = await db.execute(
+          `
             INSERT INTO users (
               name, email, phone, password_hash, auth_provider, role, department,
               can_add_task, can_assign_task, email_verified, phone_verified,
               is_active, must_change_password, created_at, updated_at
             ) VALUES (?, ?, ?, ?, 'local', 'user', ?, 0, 0, 0, 0, 1, 0, ?, ?)
-          `)
-          .run(name, email, phone, passwordHash, department, now, now);
+          `,
+          name,
+          email,
+          phone,
+          passwordHash,
+          department,
+          now,
+          now,
+        );
         userId = Number(insertResult.lastInsertRowid);
-        recordAudit(db, userId, 'user', userId, 'user_registered', { email, phone, department });
+        await recordAudit(db, userId, 'user', userId, 'user_registered', { email, phone, department });
       }
 
       const emailOtp = await otpService.issueOtp(userId, 'signup', 'email', email, false);
 
-      const userRow = queryOne<UserRow>(db, 'SELECT * FROM users WHERE id = ?', userId)!;
+      const userRow = (await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', userId))!;
       res.status(201).json({
         userId,
         email,
@@ -138,7 +152,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
     }
   });
 
-  router.post('/verify-otp', (req, res) => {
+  router.post('/verify-otp', async (req, res, next) => {
     try {
       const userId = Number(req.body?.userId);
       const emailCode = req.body?.emailCode
@@ -156,7 +170,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         return;
       }
 
-      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow | undefined;
+      const user = await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', userId);
       if (!user) {
         res.status(404).json({ error: 'Registration account not found.' });
         return;
@@ -164,12 +178,12 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
 
       const now = nowIso();
       if (user.email_verified !== 1) {
-        otpService.verifyOtp(userId, 'signup', 'email', emailCode);
-        db.prepare('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?').run(now, userId);
+        await otpService.verifyOtp(userId, 'signup', 'email', emailCode);
+        await db.execute('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', now, userId);
       }
 
-      const updated = queryOne<UserRow>(db, 'SELECT * FROM users WHERE id = ?', userId)!;
-      recordAudit(db, userId, 'user', userId, 'user_otp_verified', {
+      const updated = (await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', userId))!;
+      await recordAudit(db, userId, 'user', userId, 'user_otp_verified', {
         email: updated.email,
       });
       res.json({
@@ -183,11 +197,11 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         res.status(error.statusCode).json({ error: error.message });
         return;
       }
-      throw error;
+      next(error);
     }
   });
 
-  router.post('/resend-otp', async (req, res) => {
+  router.post('/resend-otp', async (req, res, next) => {
     try {
       const userId = Number(req.body?.userId);
       if (!Number.isInteger(userId) || userId <= 0) {
@@ -195,7 +209,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         return;
       }
 
-      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow | undefined;
+      const user = await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', userId);
       if (!user) {
         res.status(404).json({ error: 'Account not found.' });
         return;
@@ -226,7 +240,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         return;
       }
 
-      const user = findUserByIdentifier(db, identifier);
+      const user = await findUserByIdentifier(db, identifier);
       if (!user) {
         res.status(401).json({ error: 'Invalid credentials.' });
         return;
@@ -263,7 +277,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         return;
       }
 
-      recordAudit(db, user.id, 'auth', user.id, 'login_password', { role: user.role });
+      await recordAudit(db, user.id, 'auth', user.id, 'login_password', { role: user.role });
       res.json({
         token: signAccessToken(user.id, jwtSecret),
         user: toSafeUser(user),
@@ -292,44 +306,53 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
       }
 
       const now = nowIso();
-      let user = db
-        .prepare('SELECT * FROM users WHERE google_sub = ? OR email = ? COLLATE NOCASE')
-        .get(identity.sub, identity.email) as UserRow | undefined;
+      let user = await db.queryOne<UserRow>(
+        'SELECT * FROM users WHERE google_sub = ? OR LOWER(email) = LOWER(?)',
+        identity.sub,
+        identity.email,
+      );
 
       if (!user) {
-        const inserted = db
-          .prepare(`
+        const inserted = await db.execute(
+          `
             INSERT INTO users (
               name, email, phone, password_hash, google_sub, auth_provider, role, department,
               can_add_task, can_assign_task, email_verified, phone_verified,
               is_active, must_change_password, created_at, updated_at
             ) VALUES (?, ?, NULL, NULL, ?, 'google', 'user', 'General', 0, 0, 1, 0, 1, 0, ?, ?)
-          `)
-          .run(identity.name, identity.email, identity.sub, now, now);
-        user = queryOne<UserRow>(
-          db,
-          'SELECT * FROM users WHERE id = ?',
-          Number(inserted.lastInsertRowid),
-        )!;
-        recordAudit(db, user.id, 'user', user.id, 'user_google_registered', { email: user.email });
+          `,
+          identity.name,
+          identity.email,
+          identity.sub,
+          now,
+          now,
+        );
+        user = (await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', inserted.lastInsertRowid))!;
+        await recordAudit(db, user.id, 'user', user.id, 'user_google_registered', { email: user.email });
       } else {
         if (user.is_active !== 1) {
           res.status(403).json({ error: 'Your account has been deactivated by Super Admin.' });
           return;
         }
         const nextProvider = user.password_hash ? 'both' : 'google';
-        db.prepare(`
+        await db.execute(
+          `
           UPDATE users
           SET google_sub = COALESCE(google_sub, ?),
               auth_provider = ?,
               email_verified = 1,
               updated_at = ?
           WHERE id = ?
-        `).run(identity.sub, nextProvider, now, user.id);
-        user = queryOne<UserRow>(db, 'SELECT * FROM users WHERE id = ?', user.id)!;
+          `,
+          identity.sub,
+          nextProvider,
+          now,
+          user.id,
+        );
+        user = (await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', user.id))!;
       }
 
-      recordAudit(db, user.id, 'auth', user.id, 'login_google', { role: user.role });
+      await recordAudit(db, user.id, 'auth', user.id, 'login_google', { role: user.role });
       res.json({
         token: signAccessToken(user.id, jwtSecret),
         user: toSafeUser(user),
@@ -348,7 +371,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         return;
       }
 
-      const user = findUserByIdentifier(db, identifier);
+      const user = await findUserByIdentifier(db, identifier);
       if (!user) {
         res.status(404).json({ error: 'No account found matching that email or phone number.' });
         return;
@@ -377,7 +400,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
     }
   });
 
-  router.post('/forgot-password/reset', (req, res) => {
+  router.post('/forgot-password/reset', async (req, res, next) => {
     try {
       const userId = Number(req.body?.userId);
       const code = String(req.body?.code ?? '');
@@ -392,66 +415,82 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         return;
       }
 
-      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow | undefined;
+      const user = await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', userId);
       if (!user) {
         res.status(404).json({ error: 'Account not found.' });
         return;
       }
 
-      otpService.verifyOtp(userId, 'password_reset', 'email', code);
+      await otpService.verifyOtp(userId, 'password_reset', 'email', code);
 
       const passwordHash = bcrypt.hashSync(newPassword, 10);
       const nextProvider = user.auth_provider === 'google' ? 'both' : user.auth_provider;
-      db.prepare(`
+      await db.execute(
+        `
         UPDATE users
         SET password_hash = ?, auth_provider = ?, must_change_password = 0, updated_at = ?
         WHERE id = ?
-      `).run(passwordHash, nextProvider, nowIso(), userId);
+        `,
+        passwordHash,
+        nextProvider,
+        nowIso(),
+        userId,
+      );
 
-      recordAudit(db, userId, 'auth', userId, 'password_reset_via_otp', { channel: 'email' });
+      await recordAudit(db, userId, 'auth', userId, 'password_reset_via_otp', { channel: 'email' });
       res.json({ message: 'Password updated successfully. You can now sign in.' });
     } catch (error) {
       if (error instanceof OtpError) {
         res.status(error.statusCode).json({ error: error.message });
         return;
       }
-      throw error;
+      next(error);
     }
   });
 
-  router.post('/change-password', authenticate, (req, res) => {
-    const userId = req.user!.id;
-    const currentPassword = String(req.body?.currentPassword ?? '');
-    const newPassword = String(req.body?.newPassword ?? '');
+  router.post('/change-password', authenticate, async (req, res, next) => {
+    try {
+      const userId = req.user!.id;
+      const currentPassword = String(req.body?.currentPassword ?? '');
+      const newPassword = String(req.body?.newPassword ?? '');
 
-    if (newPassword.length < 6) {
-      res.status(400).json({ error: 'New password must be at least 6 characters.' });
-      return;
-    }
-
-    const row = queryOne<UserRow>(db, 'SELECT * FROM users WHERE id = ?', userId)!;
-    if (row.password_hash) {
-      if (!currentPassword || !bcrypt.compareSync(currentPassword, row.password_hash)) {
-        res.status(400).json({ error: 'Current password is incorrect.' });
+      if (newPassword.length < 6) {
+        res.status(400).json({ error: 'New password must be at least 6 characters.' });
         return;
       }
-      if (row.must_change_password === 1 && currentPassword === newPassword) {
-        res.status(400).json({ error: 'New password must differ from the default bootstrap password.' });
-        return;
+
+      const row = (await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', userId))!;
+      if (row.password_hash) {
+        if (!currentPassword || !bcrypt.compareSync(currentPassword, row.password_hash)) {
+          res.status(400).json({ error: 'Current password is incorrect.' });
+          return;
+        }
+        if (row.must_change_password === 1 && currentPassword === newPassword) {
+          res.status(400).json({ error: 'New password must differ from the default bootstrap password.' });
+          return;
+        }
       }
+
+      const passwordHash = bcrypt.hashSync(newPassword, 10);
+      const nextProvider = row.auth_provider === 'google' ? 'both' : row.auth_provider;
+      await db.execute(
+        `
+        UPDATE users
+        SET password_hash = ?, auth_provider = ?, must_change_password = 0, updated_at = ?
+        WHERE id = ?
+        `,
+        passwordHash,
+        nextProvider,
+        nowIso(),
+        userId,
+      );
+
+      const updated = (await db.queryOne<UserRow>('SELECT * FROM users WHERE id = ?', userId))!;
+      await recordAudit(db, userId, 'auth', userId, 'password_changed', {});
+      res.json({ user: toSafeUser(updated) });
+    } catch (err) {
+      next(err);
     }
-
-    const passwordHash = bcrypt.hashSync(newPassword, 10);
-    const nextProvider = row.auth_provider === 'google' ? 'both' : row.auth_provider;
-    db.prepare(`
-      UPDATE users
-      SET password_hash = ?, auth_provider = ?, must_change_password = 0, updated_at = ?
-      WHERE id = ?
-    `).run(passwordHash, nextProvider, nowIso(), userId);
-
-    const updated = queryOne<UserRow>(db, 'SELECT * FROM users WHERE id = ?', userId)!;
-    recordAudit(db, userId, 'auth', userId, 'password_changed', {});
-    res.json({ user: toSafeUser(updated) });
   });
 
   router.get('/me', authenticate, (req, res) => {
@@ -495,7 +534,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         'Your Vinay Enterprises Task Manager SMTP relay is connected and working properly.',
       );
 
-      recordAudit(db, req.user!.id, 'auth', req.user!.id, 'smtp_verified', { to: target });
+      await recordAudit(db, req.user!.id, 'auth', req.user!.id, 'smtp_verified', { to: target });
       res.json({ ok: true, to: target, message: `Test email sent to ${target}.` });
     },
   );

@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DbClient } from '../db/client.js';
 import { nowIso } from '../utils/validators.js';
 import { EmailService } from './emailService.js';
 
@@ -10,39 +10,55 @@ export function setNotificationEmailService(service: EmailService | null): void 
 }
 
 /** Writes an immutable audit trail entry for Super Admin oversight. */
-export function recordAudit(
-  db: DatabaseSync,
+export async function recordAudit(
+  db: DbClient,
   actorId: number | null,
   entityType: 'user' | 'task' | 'category' | 'auth',
   entityId: number | null,
   action: string,
   details: Record<string, unknown> = {},
-): void {
-  db.prepare(`
+): Promise<void> {
+  await db.execute(
+    `
     INSERT INTO audit_logs (actor_id, entity_type, entity_id, action, details_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(actorId, entityType, entityId, action, JSON.stringify(details), nowIso());
+    `,
+    actorId,
+    entityType,
+    entityId,
+    action,
+    JSON.stringify(details),
+    nowIso(),
+  );
 }
 
 /** Creates an in-app notification for a target user and dispatches an optional SMTP email. */
-export function createNotification(
-  db: DatabaseSync,
+export async function createNotification(
+  db: DbClient,
   userId: number,
   taskId: number | null,
   title: string,
   message: string,
-): void {
-  db.prepare(`
+): Promise<void> {
+  await db.execute(
+    `
     INSERT INTO notifications (user_id, task_id, title, message, is_read, created_at)
     VALUES (?, ?, ?, ?, 0, ?)
-  `).run(userId, taskId, title, message, nowIso());
+    `,
+    userId,
+    taskId,
+    title,
+    message,
+    nowIso(),
+  );
 
   if (notificationEmailService?.isConfigured && notificationEmailService.sendNotifications) {
-    const recipient = db
-      .prepare('SELECT name, email, is_active, email_verified FROM users WHERE id = ?')
-      .get(userId) as
-      | { name: string; email: string; is_active: number; email_verified: number }
-      | undefined;
+    const recipient = await db.queryOne<{
+      name: string;
+      email: string;
+      is_active: number;
+      email_verified: number;
+    }>('SELECT name, email, is_active, email_verified FROM users WHERE id = ?', userId);
 
     if (recipient && recipient.is_active === 1 && recipient.email_verified === 1) {
       void notificationEmailService

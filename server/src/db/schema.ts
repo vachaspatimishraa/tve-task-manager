@@ -1,12 +1,16 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DbClient } from './client.js';
 
-/** Creates all application tables and indexes if they do not already exist. */
-export function initializeSchema(db: DatabaseSync): void {
-  db.exec(`
+/** Creates all application tables and indexes if they do not already exist (SQLite & PostgreSQL). */
+export async function initializeSchema(db: DbClient): Promise<void> {
+  const isPg = db.dialect === 'postgres';
+  const pk = isPg ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT';
+  const uniqueCi = isPg ? 'UNIQUE' : 'UNIQUE COLLATE NOCASE';
+
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      email TEXT NOT NULL ${uniqueCi},
       phone TEXT UNIQUE,
       password_hash TEXT,
       google_sub TEXT UNIQUE,
@@ -26,7 +30,7 @@ export function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS otp_verifications (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'phone_bind', 'password_reset')),
       channel TEXT NOT NULL CHECK (channel IN ('email', 'phone')),
@@ -40,15 +44,15 @@ export function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS categories (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      id ${pk},
+      name TEXT NOT NULL ${uniqueCi},
       is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
       created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
       created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS tasks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       title TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
@@ -72,7 +76,7 @@ export function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS task_attachments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
       uploaded_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
       attachment_type TEXT NOT NULL DEFAULT 'task_doc' CHECK (attachment_type IN ('task_doc', 'completion_proof')),
@@ -84,7 +88,7 @@ export function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS task_comments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
       body TEXT NOT NULL,
@@ -92,7 +96,7 @@ export function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS audit_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       entity_type TEXT NOT NULL,
       entity_id INTEGER,
@@ -102,7 +106,7 @@ export function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS notifications (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
@@ -122,4 +126,10 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_otp_user_purpose ON otp_verifications(user_id, purpose, channel);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read);
   `);
+  if (isPg) {
+    await db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_name_lower ON categories (LOWER(name));
+    `);
+  }
 }

@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import { Router } from 'express';
-import { DatabaseSync } from 'node:sqlite';
-import { queryAll, queryOne } from '../db/connection.js';
+import { DbClient } from '../db/client.js';
 import {
   hasTaskPermission,
   requireAdminOrSuper,
@@ -55,8 +54,8 @@ interface EnrichedTaskRow extends TaskRow {
   assigner_name: string | null;
   completer_name: string | null;
   deleter_name: string | null;
-  attachment_count: number;
-  comment_count: number;
+  attachment_count: number | string;
+  comment_count: number | string;
 }
 
 function canAccessTask(user: SafeUser, task: TaskRow): boolean {
@@ -107,8 +106,8 @@ function formatTaskDto(row: EnrichedTaskRow) {
     deletedAt: row.deleted_at,
     deletedBy: row.deleted_by,
     deleterName: row.deleter_name,
-    attachmentCount: row.attachment_count ?? 0,
-    commentCount: row.comment_count ?? 0,
+    attachmentCount: Number(row.attachment_count ?? 0),
+    commentCount: Number(row.comment_count ?? 0),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -132,22 +131,23 @@ const TASK_SELECT_SQL = `
   LEFT JOIN users du ON du.id = t.deleted_by
 `;
 
-function saveAttachmentRows(
-  db: DatabaseSync,
+async function saveAttachmentRows(
+  db: DbClient,
   taskId: number,
   userId: number,
   type: AttachmentType,
   files: Express.Multer.File[] | undefined,
-): void {
+): Promise<void> {
   if (!files || files.length === 0) return;
   const now = nowIso();
-  const stmt = db.prepare(`
+  const sql = `
     INSERT INTO task_attachments (
       task_id, uploaded_by, attachment_type, original_name, stored_name, mime_type, size_bytes, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
   for (const file of files) {
-    stmt.run(
+    await db.execute(
+      sql,
       taskId,
       userId,
       type,
@@ -161,7 +161,7 @@ function saveAttachmentRows(
 }
 
 export interface TasksRouterDeps {
-  db: DatabaseSync;
+  db: DbClient;
   uploadDir: string;
   authenticate: ReturnType<typeof import('../middleware/auth.js').createAuthMiddleware>;
 }
@@ -217,7 +217,7 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
     };
   }
 
-  function buildFilteredQuery(
+  async function buildFilteredQuery(
     req: import('express').Request,
     pagination?: { limit: number; offset: number },
   ) {
@@ -241,7 +241,7 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
 
     const search = String(req.query.search ?? '').trim();
     if (search) {
-      conditions.push('(t.title LIKE ? OR t.description LIKE ? OR t.category_name LIKE ?)');
+      conditions.push('(LOWER(t.title) LIKE LOWER(?) OR LOWER(t.description) LIKE LOWER(?) OR LOWER(t.category_name) LIKE LOWER(?))');
       const like = `%${search}%`;
       params.push(like, like, like);
     }
@@ -260,7 +260,7 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
 
     const category = String(req.query.category ?? '').trim();
     if (category) {
-      conditions.push('t.category_name = ? COLLATE NOCASE');
+      conditions.push('LOWER(t.category_name) = LOWER(?)');
       params.push(category);
     }
 
@@ -293,18 +293,16 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
           ? 'ORDER BY t.created_at DESC'
           : 'ORDER BY t.due_at ASC, t.id DESC';
 
-    const countRow = queryOne<{ total: number }>(
-      db,
+    const countRow = await db.queryOne<{ total: number | string }>(
       `SELECT COUNT(*) AS total FROM tasks t ${whereClause}`,
       ...params,
     );
-    const total = countRow?.total ?? 0;
+    const total = Number(countRow?.total ?? 0);
 
     const limitClause = pagination ? 'LIMIT ? OFFSET ?' : '';
     const queryParams = pagination ? [...params, pagination.limit, pagination.offset] : params;
 
-    const rows = queryAll<EnrichedTaskRow>(
-      db,
+    const rows = await db.queryAll<EnrichedTaskRow>(
       `${TASK_SELECT_SQL} ${whereClause} ${orderClause} ${limitClause}`,
       ...queryParams,
     );
@@ -312,15 +310,16 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
     return { tasks: rows.map(formatTaskDto), total };
   }
 
-  router.get('/stats', (req, res) => {
-    const user = req.user!;
-    const now = nowIso();
-    const todayPrefix = now.slice(0, 10);
-    const scopeSql = user.role === 'user' ? 'AND assigned_to = ?' : '';
-    const scopeParams = user.role === 'user' ? [user.id] : [];
+  router.get('/stats', async (req, res, next) => {
+    try {
+      const user = req.user!;
+      const now = nowIso();
+      const todayPrefix = now.slice(0, 10);
+      const scopeSql = user.role === 'user' ? 'AND assigned_to = ?' : '';
+      const scopeParams = user.role === 'user' ? [user.id] : [];
 
-    const summary = db
-      .prepare(`
+      const summary = (await db.queryOne<Record<string, number | string | null>>(
+        `
         SELECT
           COUNT(*) AS total,
           SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
@@ -331,33 +330,48 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
           SUM(CASE WHEN assigned_to IS NULL THEN 1 ELSE 0 END) AS unassigned
         FROM tasks
         WHERE deleted_at IS NULL ${scopeSql}
-      `)
-      .get(now, todayPrefix, ...scopeParams) as Record<string, number | null>;
+        `,
+        now,
+        todayPrefix,
+        ...scopeParams,
+      )) ?? {};
 
-    const trashedRow =
-      user.role === 'super_admin'
-        ? (db.prepare('SELECT COUNT(*) AS cnt FROM tasks WHERE deleted_at IS NOT NULL').get() as {
-            cnt: number;
-          })
-        : { cnt: 0 };
+      const trashedRow =
+        user.role === 'super_admin'
+          ? ((await db.queryOne<{ cnt: number | string }>(
+              'SELECT COUNT(*) AS cnt FROM tasks WHERE deleted_at IS NOT NULL',
+            )) ?? { cnt: 0 })
+          : { cnt: 0 };
 
-    const byCategory = db
-      .prepare(`
-        SELECT category_name AS categoryName,
+      const byCategoryRaw = await db.queryAll<{
+        categoryName: string;
+        total: number | string;
+        completed: number | string | null;
+      }>(
+        `
+        SELECT category_name AS "categoryName",
           COUNT(*) AS total,
           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
         FROM tasks
         WHERE deleted_at IS NULL ${scopeSql}
         GROUP BY category_name
         ORDER BY total DESC
-      `)
-      .all(...scopeParams);
+        `,
+        ...scopeParams,
+      );
 
-    const byAssignee =
-      user.role !== 'user'
-        ? db
-            .prepare(`
-              SELECT u.id AS userId, u.name, u.department,
+      const byAssigneeRaw =
+        user.role !== 'user'
+          ? await db.queryAll<{
+              userId: number;
+              name: string;
+              department: string;
+              total: number | string;
+              completed: number | string | null;
+              overdue: number | string | null;
+            }>(
+              `
+              SELECT u.id AS "userId", u.name, u.department,
                 COUNT(t.id) AS total,
                 SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) AS completed,
                 SUM(CASE WHEN t.status != 'completed' AND t.due_at < ? THEN 1 ELSE 0 END) AS overdue
@@ -365,28 +379,44 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
               INNER JOIN tasks t ON t.assigned_to = u.id AND t.deleted_at IS NULL
               GROUP BY u.id
               ORDER BY total DESC
-            `)
-            .all(now)
-        : [];
+              `,
+              now,
+            )
+          : [];
 
-    res.json({
-      stats: {
-        total: summary.total ?? 0,
-        pending: summary.pending ?? 0,
-        inProgress: summary.in_progress ?? 0,
-        completed: summary.completed ?? 0,
-        overdue: summary.overdue ?? 0,
-        dueToday: summary.due_today ?? 0,
-        unassigned: summary.unassigned ?? 0,
-        trashed: trashedRow.cnt,
-      },
-      byCategory,
-      byAssignee,
-    });
+      res.json({
+        stats: {
+          total: Number(summary.total ?? 0),
+          pending: Number(summary.pending ?? 0),
+          inProgress: Number(summary.in_progress ?? 0),
+          completed: Number(summary.completed ?? 0),
+          overdue: Number(summary.overdue ?? 0),
+          dueToday: Number(summary.due_today ?? 0),
+          unassigned: Number(summary.unassigned ?? 0),
+          trashed: Number(trashedRow.cnt ?? 0),
+        },
+        byCategory: byCategoryRaw.map((c) => ({
+          categoryName: c.categoryName,
+          total: Number(c.total ?? 0),
+          completed: Number(c.completed ?? 0),
+        })),
+        byAssignee: byAssigneeRaw.map((a) => ({
+          userId: a.userId,
+          name: a.name,
+          department: a.department,
+          total: Number(a.total ?? 0),
+          completed: Number(a.completed ?? 0),
+          overdue: Number(a.overdue ?? 0),
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  router.get('/export/csv', requireAdminOrSuper, (req, res) => {
-    const { tasks } = buildFilteredQuery(req, { limit: 5000, offset: 0 });
+  router.get('/export/csv', requireAdminOrSuper, async (req, res, next) => {
+    try {
+      const { tasks } = await buildFilteredQuery(req, { limit: 5000, offset: 0 });
     const headers = [
       'ID',
       'Title',
@@ -428,96 +458,106 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="vinay-enterprises-tasks.csv"');
     res.send(lines.join('\n'));
-  });
-
-  router.get('/', (req, res) => {
-    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
-    const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 50) || 50));
-    const offset = (page - 1) * limit;
-    const { tasks, total } = buildFilteredQuery(req, { limit, offset });
-    const totalPages = Math.max(1, Math.ceil(total / limit));
-    res.json({
-      tasks,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages,
-        hasMore: page < totalPages,
-      },
-    });
-  });
-
-  router.get('/:id', (req, res) => {
-    const taskId = Number(req.params.id);
-    const row = db
-      .prepare(`${TASK_SELECT_SQL} WHERE t.id = ?`)
-      .get(taskId) as EnrichedTaskRow | undefined;
-    if (!row || !canAccessTask(req.user!, row)) {
-      res.status(404).json({ error: 'Task not found.' });
-      return;
+    } catch (err) {
+      next(err);
     }
+  });
 
-    const attachments = queryAll<AttachmentRow & { uploader_name: string | null }>(
-      db,
-      `
+  router.get('/', async (req, res, next) => {
+    try {
+      const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+      const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 50) || 50));
+      const offset = (page - 1) * limit;
+      const { tasks, total } = await buildFilteredQuery(req, { limit, offset });
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      res.json({
+        tasks,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages,
+          hasMore: page < totalPages,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:id', async (req, res, next) => {
+    try {
+      const taskId = Number(req.params.id);
+      const row = await db.queryOne<EnrichedTaskRow>(`${TASK_SELECT_SQL} WHERE t.id = ?`, taskId);
+      if (!row || !canAccessTask(req.user!, row)) {
+        res.status(404).json({ error: 'Task not found.' });
+        return;
+      }
+
+      const attachments = await db.queryAll<AttachmentRow & { uploader_name: string | null }>(
+        `
         SELECT ta.*, u.name AS uploader_name
         FROM task_attachments ta
         LEFT JOIN users u ON u.id = ta.uploaded_by
         WHERE ta.task_id = ?
         ORDER BY ta.id ASC
-      `,
-      taskId,
-    );
+        `,
+        taskId,
+      );
 
-    const comments = db
-      .prepare(`
-        SELECT tc.id, tc.task_id AS taskId, tc.user_id AS userId, tc.body, tc.created_at AS createdAt,
-          u.name AS authorName, u.role AS authorRole
+      const comments = await db.queryAll<Record<string, unknown>>(
+        `
+        SELECT tc.id, tc.task_id AS "taskId", tc.user_id AS "userId", tc.body, tc.created_at AS "createdAt",
+          u.name AS "authorName", u.role AS "authorRole"
         FROM task_comments tc
         LEFT JOIN users u ON u.id = tc.user_id
         WHERE tc.task_id = ?
         ORDER BY tc.id ASC
-      `)
-      .all(taskId);
+        `,
+        taskId,
+      );
 
-    const activity = db
-      .prepare(`
-        SELECT al.id, al.action, al.details_json AS detailsJson, al.created_at AS createdAt,
-          u.name AS actorName, u.role AS actorRole
+      const activity = await db.queryAll<Record<string, unknown>>(
+        `
+        SELECT al.id, al.action, al.details_json AS "detailsJson", al.created_at AS "createdAt",
+          u.name AS "actorName", u.role AS "actorRole"
         FROM audit_logs al
         LEFT JOIN users u ON u.id = al.actor_id
         WHERE al.entity_type = 'task' AND al.entity_id = ?
         ORDER BY al.id DESC
-      `)
-      .all(taskId);
+        `,
+        taskId,
+      );
 
-    res.json({
-      task: formatTaskDto(row),
-      attachments: attachments.map((a) => ({
-        id: a.id,
-        taskId: a.task_id,
-        uploadedBy: a.uploaded_by,
-        uploaderName: a.uploader_name,
-        attachmentType: a.attachment_type,
-        originalName: a.original_name,
-        mimeType: a.mime_type,
-        sizeBytes: a.size_bytes,
-        createdAt: a.created_at,
-      })),
-      comments,
-      activity,
-    });
+      res.json({
+        task: formatTaskDto(row),
+        attachments: attachments.map((a) => ({
+          id: a.id,
+          taskId: a.task_id,
+          uploadedBy: a.uploaded_by,
+          uploaderName: a.uploader_name,
+          attachmentType: a.attachment_type,
+          originalName: a.original_name,
+          mimeType: a.mime_type,
+          sizeBytes: a.size_bytes,
+          createdAt: a.created_at,
+        })),
+        comments,
+        activity,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  const getEnrichedTask = (id: number) =>
-    queryOne<EnrichedTaskRow>(db, `${TASK_SELECT_SQL} WHERE t.id = ?`, id)!;
+  const getEnrichedTask = async (id: number) =>
+    (await db.queryOne<EnrichedTaskRow>(`${TASK_SELECT_SQL} WHERE t.id = ?`, id))!;
 
   router.post(
     '/',
     requirePermission('add_task'),
     uploadFilesMiddleware('attachments', 10),
-    (req, res) => {
+    async (req, res, next) => {
       const files = req.files as Express.Multer.File[] | undefined;
       try {
         const title = String(req.body?.title ?? '').trim();
@@ -564,11 +604,10 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
             return;
           }
           const candidateId = Number(rawAssignedTo);
-          const assignee = db
-            .prepare(
-              'SELECT id, name FROM users WHERE id = ? AND is_active = 1 AND email_verified = 1',
-            )
-            .get(candidateId) as { id: number; name: string } | undefined;
+          const assignee = await db.queryOne<{ id: number; name: string }>(
+            'SELECT id, name FROM users WHERE id = ? AND is_active = 1 AND email_verified = 1',
+            candidateId,
+          );
           if (!assignee) {
             cleanupUploadedFiles(files);
             res.status(400).json({ error: 'Selected assignee is invalid or not verified.' });
@@ -577,40 +616,39 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
           assignedTo = assignee.id;
         }
 
-        const category = resolveOrCreateCategory(db, categoryName, req.user!.id);
+        const category = await resolveOrCreateCategory(db, categoryName, req.user!.id);
         const now = nowIso();
         const dueAt = combineDueAt(dueDate, dueTime);
 
-        const inserted = db
-          .prepare(`
+        const inserted = await db.execute(
+          `
             INSERT INTO tasks (
               title, description, priority, category_id, category_name,
               due_date, due_time, due_at, status,
               created_by, assigned_to, assigned_by, assigned_at,
               created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
-          `)
-          .run(
-            title,
-            description,
-            priority,
-            category.id,
-            category.name,
-            dueDate,
-            dueTime,
-            dueAt,
-            req.user!.id,
-            assignedTo,
-            assignedTo ? req.user!.id : null,
-            assignedTo ? now : null,
-            now,
-            now,
-          );
+          `,
+          title,
+          description,
+          priority,
+          category.id,
+          category.name,
+          dueDate,
+          dueTime,
+          dueAt,
+          req.user!.id,
+          assignedTo,
+          assignedTo ? req.user!.id : null,
+          assignedTo ? now : null,
+          now,
+          now,
+        );
 
         const taskId = Number(inserted.lastInsertRowid);
-        saveAttachmentRows(db, taskId, req.user!.id, 'task_doc', files);
+        await saveAttachmentRows(db, taskId, req.user!.id, 'task_doc', files);
 
-        recordAudit(db, req.user!.id, 'task', taskId, 'task_created', {
+        await recordAudit(db, req.user!.id, 'task', taskId, 'task_created', {
           title,
           priority,
           categoryName: category.name,
@@ -619,7 +657,7 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
         });
 
         if (assignedTo && assignedTo !== req.user!.id) {
-          createNotification(
+          await createNotification(
             db,
             assignedTo,
             taskId,
@@ -628,194 +666,219 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
           );
         }
 
-        res.status(201).json({ task: formatTaskDto(getEnrichedTask(taskId)) });
+        res.status(201).json({ task: formatTaskDto(await getEnrichedTask(taskId)) });
       } catch (error) {
         cleanupUploadedFiles(files);
-        throw error;
+        next(error);
       }
     },
   );
 
-  router.patch('/:id', requireAdminOrSuper, (req, res) => {
-    const taskId = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL').get(taskId) as
-      | TaskRow
-      | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Active task not found.' });
-      return;
-    }
+  router.patch('/:id', requireAdminOrSuper, async (req, res, next) => {
+    try {
+      const taskId = Number(req.params.id);
+      const existing = await db.queryOne<TaskRow>(
+        'SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL',
+        taskId,
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Active task not found.' });
+        return;
+      }
 
-    const nextTitle =
-      req.body?.title !== undefined ? String(req.body.title).trim() : existing.title;
-    const nextDescription =
-      req.body?.description !== undefined ? String(req.body.description).trim() : existing.description;
-    const nextPriority =
-      req.body?.priority !== undefined
-        ? (String(req.body.priority).trim().toLowerCase() as TaskPriority)
-        : existing.priority;
-    const nextDueDate =
-      req.body?.dueDate !== undefined ? String(req.body.dueDate).trim() : existing.due_date;
-    const nextDueTime =
-      req.body?.dueTime !== undefined ? String(req.body.dueTime).trim() : existing.due_time;
+      const nextTitle =
+        req.body?.title !== undefined ? String(req.body.title).trim() : existing.title;
+      const nextDescription =
+        req.body?.description !== undefined ? String(req.body.description).trim() : existing.description;
+      const nextPriority =
+        req.body?.priority !== undefined
+          ? (String(req.body.priority).trim().toLowerCase() as TaskPriority)
+          : existing.priority;
+      const nextDueDate =
+        req.body?.dueDate !== undefined ? String(req.body.dueDate).trim() : existing.due_date;
+      const nextDueTime =
+        req.body?.dueTime !== undefined ? String(req.body.dueTime).trim() : existing.due_time;
 
-    if (nextTitle.length < 2) {
-      res.status(400).json({ error: 'Task title must be at least 2 characters.' });
-      return;
-    }
-    if (!VALID_PRIORITIES.includes(nextPriority)) {
-      res.status(400).json({ error: 'Invalid priority.' });
-      return;
-    }
-    if (!isValidDateString(nextDueDate) || !isValidTimeString(nextDueTime)) {
-      res.status(400).json({ error: 'Invalid due date or time.' });
-      return;
-    }
+      if (nextTitle.length < 2) {
+        res.status(400).json({ error: 'Task title must be at least 2 characters.' });
+        return;
+      }
+      if (!VALID_PRIORITIES.includes(nextPriority)) {
+        res.status(400).json({ error: 'Invalid priority.' });
+        return;
+      }
+      if (!isValidDateString(nextDueDate) || !isValidTimeString(nextDueTime)) {
+        res.status(400).json({ error: 'Invalid due date or time.' });
+        return;
+      }
 
-    let categoryId = existing.category_id;
-    let categoryName = existing.category_name;
-    if (req.body?.categoryName !== undefined) {
-      const resolved = resolveOrCreateCategory(db, String(req.body.categoryName), req.user!.id);
-      categoryId = resolved.id;
-      categoryName = resolved.name;
+      let categoryId = existing.category_id;
+      let categoryName = existing.category_name;
+      if (req.body?.categoryName !== undefined) {
+        const resolved = await resolveOrCreateCategory(db, String(req.body.categoryName), req.user!.id);
+        categoryId = resolved.id;
+        categoryName = resolved.name;
+      }
+
+      const now = nowIso();
+      await db.execute(
+        `
+        UPDATE tasks
+        SET title = ?, description = ?, priority = ?, category_id = ?, category_name = ?,
+            due_date = ?, due_time = ?, due_at = ?, updated_at = ?
+        WHERE id = ?
+        `,
+        nextTitle,
+        nextDescription,
+        nextPriority,
+        categoryId,
+        categoryName,
+        nextDueDate,
+        nextDueTime,
+        combineDueAt(nextDueDate, nextDueTime),
+        now,
+        taskId,
+      );
+
+      await recordAudit(db, req.user!.id, 'task', taskId, 'task_updated', { title: nextTitle });
+      res.json({ task: formatTaskDto(await getEnrichedTask(taskId)) });
+    } catch (err) {
+      next(err);
     }
-
-    const now = nowIso();
-    db.prepare(`
-      UPDATE tasks
-      SET title = ?, description = ?, priority = ?, category_id = ?, category_name = ?,
-          due_date = ?, due_time = ?, due_at = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      nextTitle,
-      nextDescription,
-      nextPriority,
-      categoryId,
-      categoryName,
-      nextDueDate,
-      nextDueTime,
-      combineDueAt(nextDueDate, nextDueTime),
-      now,
-      taskId,
-    );
-
-    recordAudit(db, req.user!.id, 'task', taskId, 'task_updated', { title: nextTitle });
-    res.json({ task: formatTaskDto(getEnrichedTask(taskId)) });
   });
 
   router.post(
     '/:id/attachments',
     requireAdminOrSuper,
     uploadFilesMiddleware('attachments', 10),
-    (req, res) => {
+    async (req, res, next) => {
       const files = req.files as Express.Multer.File[] | undefined;
-      const taskId = Number(req.params.id);
-      const existing = db.prepare('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL').get(taskId) as
-        | TaskRow
-        | undefined;
-      if (!existing) {
-        cleanupUploadedFiles(files);
-        res.status(404).json({ error: 'Active task not found.' });
-        return;
-      }
-      if (!files || files.length === 0) {
-        res.status(400).json({ error: 'At least one attachment file is required.' });
-        return;
-      }
+      try {
+        const taskId = Number(req.params.id);
+        const existing = await db.queryOne<TaskRow>(
+          'SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL',
+          taskId,
+        );
+        if (!existing) {
+          cleanupUploadedFiles(files);
+          res.status(404).json({ error: 'Active task not found.' });
+          return;
+        }
+        if (!files || files.length === 0) {
+          res.status(400).json({ error: 'At least one attachment file is required.' });
+          return;
+        }
 
-      saveAttachmentRows(db, taskId, req.user!.id, 'task_doc', files);
-      recordAudit(db, req.user!.id, 'task', taskId, 'attachments_added', { count: files.length });
-      res.status(201).json({ added: files.length });
+        await saveAttachmentRows(db, taskId, req.user!.id, 'task_doc', files);
+        await recordAudit(db, req.user!.id, 'task', taskId, 'attachments_added', { count: files.length });
+        res.status(201).json({ added: files.length });
+      } catch (err) {
+        cleanupUploadedFiles(files);
+        next(err);
+      }
     },
   );
 
-  router.delete('/:id/attachments/:attachmentId', requireAdminOrSuper, (req, res) => {
-    const taskId = Number(req.params.id);
-    const attachmentId = Number(req.params.attachmentId);
+  router.delete('/:id/attachments/:attachmentId', requireAdminOrSuper, async (req, res, next) => {
+    try {
+      const taskId = Number(req.params.id);
+      const attachmentId = Number(req.params.attachmentId);
 
-    const existing = db.prepare('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL').get(taskId) as
-      | TaskRow
-      | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Active task not found.' });
-      return;
-    }
-
-    const attachment = db
-      .prepare('SELECT * FROM task_attachments WHERE id = ? AND task_id = ?')
-      .get(attachmentId, taskId) as AttachmentRow | undefined;
-    if (!attachment) {
-      res.status(404).json({ error: 'Attachment not found.' });
-      return;
-    }
-
-    fs.rmSync(resolveSafeUploadPath(uploadDir, attachment.stored_name), { force: true });
-    db.prepare('DELETE FROM task_attachments WHERE id = ? AND task_id = ?').run(
-      attachmentId,
-      taskId,
-    );
-    recordAudit(db, req.user!.id, 'task', taskId, 'attachment_deleted', {
-      attachmentId,
-      originalName: attachment.original_name,
-    });
-    res.json({ deleted: true, attachmentId });
-  });
-
-  router.patch('/:id/assign', requirePermission('assign_task'), (req, res) => {
-    const taskId = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL').get(taskId) as
-      | TaskRow
-      | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Active task not found.' });
-      return;
-    }
-
-    const rawAssignee = req.body?.assignedTo;
-    let nextAssignedTo: number | null = null;
-    if (rawAssignee !== null && rawAssignee !== undefined && String(rawAssignee).trim() !== '') {
-      const candidateId = Number(rawAssignee);
-      const assignee = db
-        .prepare(
-          'SELECT id, name FROM users WHERE id = ? AND is_active = 1 AND email_verified = 1',
-        )
-        .get(candidateId) as { id: number; name: string } | undefined;
-      if (!assignee) {
-        res.status(400).json({ error: 'Selected assignee is invalid or not verified.' });
+      const existing = await db.queryOne<TaskRow>(
+        'SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL',
+        taskId,
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Active task not found.' });
         return;
       }
-      nextAssignedTo = assignee.id;
-    }
 
-    const now = nowIso();
-    db.prepare(`
-      UPDATE tasks
-      SET assigned_to = ?, assigned_by = ?, assigned_at = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      nextAssignedTo,
-      nextAssignedTo ? req.user!.id : null,
-      nextAssignedTo ? now : null,
-      now,
-      taskId,
-    );
-
-    recordAudit(db, req.user!.id, 'task', taskId, 'task_assigned', {
-      previousAssignee: existing.assigned_to,
-      newAssignee: nextAssignedTo,
-    });
-
-    if (nextAssignedTo && nextAssignedTo !== req.user!.id) {
-      createNotification(
-        db,
-        nextAssignedTo,
+      const attachment = await db.queryOne<AttachmentRow>(
+        'SELECT * FROM task_attachments WHERE id = ? AND task_id = ?',
+        attachmentId,
         taskId,
-        'Task Assigned to You',
-        `${req.user!.name} assigned "${existing.title}" due ${existing.due_date} ${existing.due_time}.`,
       );
-    }
+      if (!attachment) {
+        res.status(404).json({ error: 'Attachment not found.' });
+        return;
+      }
 
-    res.json({ task: formatTaskDto(getEnrichedTask(taskId)) });
+      fs.rmSync(resolveSafeUploadPath(uploadDir, attachment.stored_name), { force: true });
+      await db.execute(
+        'DELETE FROM task_attachments WHERE id = ? AND task_id = ?',
+        attachmentId,
+        taskId,
+      );
+      await recordAudit(db, req.user!.id, 'task', taskId, 'attachment_deleted', {
+        attachmentId,
+        originalName: attachment.original_name,
+      });
+      res.json({ deleted: true, attachmentId });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/:id/assign', requirePermission('assign_task'), async (req, res, next) => {
+    try {
+      const taskId = Number(req.params.id);
+      const existing = await db.queryOne<TaskRow>(
+        'SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL',
+        taskId,
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Active task not found.' });
+        return;
+      }
+
+      const rawAssignee = req.body?.assignedTo;
+      let nextAssignedTo: number | null = null;
+      if (rawAssignee !== null && rawAssignee !== undefined && String(rawAssignee).trim() !== '') {
+        const candidateId = Number(rawAssignee);
+        const assignee = await db.queryOne<{ id: number; name: string }>(
+          'SELECT id, name FROM users WHERE id = ? AND is_active = 1 AND email_verified = 1',
+          candidateId,
+        );
+        if (!assignee) {
+          res.status(400).json({ error: 'Selected assignee is invalid or not verified.' });
+          return;
+        }
+        nextAssignedTo = assignee.id;
+      }
+
+      const now = nowIso();
+      await db.execute(
+        `
+        UPDATE tasks
+        SET assigned_to = ?, assigned_by = ?, assigned_at = ?, updated_at = ?
+        WHERE id = ?
+        `,
+        nextAssignedTo,
+        nextAssignedTo ? req.user!.id : null,
+        nextAssignedTo ? now : null,
+        now,
+        taskId,
+      );
+
+      await recordAudit(db, req.user!.id, 'task', taskId, 'task_assigned', {
+        previousAssignee: existing.assigned_to,
+        newAssignee: nextAssignedTo,
+      });
+
+      if (nextAssignedTo && nextAssignedTo !== req.user!.id) {
+        await createNotification(
+          db,
+          nextAssignedTo,
+          taskId,
+          'Task Assigned to You',
+          `${req.user!.name} assigned "${existing.title}" due ${existing.due_date} ${existing.due_time}.`,
+        );
+      }
+
+      res.json({ task: formatTaskDto(await getEnrichedTask(taskId)) });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.patch(
@@ -827,13 +890,14 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
       }
       next();
     },
-    (req, res) => {
+    async (req, res, next) => {
       const files = req.files as Express.Multer.File[] | undefined;
       try {
         const taskId = Number(req.params.id);
-        const existing = db
-          .prepare('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL')
-          .get(taskId) as TaskRow | undefined;
+        const existing = await db.queryOne<TaskRow>(
+          'SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL',
+          taskId,
+        );
         if (!existing) {
           cleanupUploadedFiles(files);
           res.status(404).json({ error: 'Active task not found.' });
@@ -867,7 +931,8 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
         const now = nowIso();
         const isCompleting = nextStatus === 'completed';
 
-        db.prepare(`
+        await db.execute(
+          `
           UPDATE tasks
           SET status = ?,
               completed_by = ?,
@@ -875,7 +940,7 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
               completion_note = ?,
               updated_at = ?
           WHERE id = ?
-        `).run(
+          `,
           nextStatus,
           isCompleting ? user.id : null,
           isCompleting ? now : null,
@@ -884,22 +949,22 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
           taskId,
         );
 
-        saveAttachmentRows(db, taskId, user.id, 'completion_proof', files);
-        recordAudit(db, user.id, 'task', taskId, `task_status_${nextStatus}`, {
+        await saveAttachmentRows(db, taskId, user.id, 'completion_proof', files);
+        await recordAudit(db, user.id, 'task', taskId, `task_status_${nextStatus}`, {
           completionNote: isCompleting ? completionNote : null,
         });
 
         if (isCompleting) {
           const notifyIds = new Set<number>();
           if (existing.created_by !== user.id) notifyIds.add(existing.created_by);
-          const superAdmins = db
-            .prepare("SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1")
-            .all() as Array<{ id: number }>;
+          const superAdmins = await db.queryAll<{ id: number }>(
+            "SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1",
+          );
           for (const sa of superAdmins) {
             if (sa.id !== user.id) notifyIds.add(sa.id);
           }
           for (const recipientId of notifyIds) {
-            createNotification(
+            await createNotification(
               db,
               recipientId,
               taskId,
@@ -909,162 +974,188 @@ export function createTasksRouter(deps: TasksRouterDeps): Router {
           }
         }
 
-        res.json({ task: formatTaskDto(getEnrichedTask(taskId)) });
+        res.json({ task: formatTaskDto(await getEnrichedTask(taskId)) });
       } catch (error) {
         cleanupUploadedFiles(files);
-        throw error;
+        next(error);
       }
     },
   );
 
-  router.delete('/:id', requireAdminOrSuper, (req, res) => {
-    const taskId = Number(req.params.id);
-    const permanent = req.query.permanent === 'true';
-    const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as TaskRow | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Task not found.' });
-      return;
-    }
-
-    if (permanent) {
-      if (req.user!.role !== 'super_admin') {
-        res.status(403).json({ error: 'Only Super Admin can permanently purge tasks from Trash.' });
+  router.delete('/:id', requireAdminOrSuper, async (req, res, next) => {
+    try {
+      const taskId = Number(req.params.id);
+      const permanent = req.query.permanent === 'true';
+      const existing = await db.queryOne<TaskRow>('SELECT * FROM tasks WHERE id = ?', taskId);
+      if (!existing) {
+        res.status(404).json({ error: 'Task not found.' });
         return;
       }
-      const attachments = db
-        .prepare('SELECT stored_name FROM task_attachments WHERE task_id = ?')
-        .all(taskId) as Array<{ stored_name: string }>;
-      for (const att of attachments) {
-        fs.rmSync(resolveSafeUploadPath(uploadDir, att.stored_name), { force: true });
-      }
-      db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
-      recordAudit(db, req.user!.id, 'task', taskId, 'task_purged', { title: existing.title });
-      res.json({ deleted: true, permanent: true });
-      return;
-    }
 
-    if (existing.deleted_at !== null) {
-      res.status(400).json({ error: 'Task is already in Trash.' });
-      return;
-    }
-
-    const now = nowIso();
-    db.prepare('UPDATE tasks SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?').run(
-      now,
-      req.user!.id,
-      now,
-      taskId,
-    );
-
-    recordAudit(db, req.user!.id, 'task', taskId, 'task_deleted', { title: existing.title });
-
-    if (req.user!.role !== 'super_admin') {
-      const superAdmins = db
-        .prepare("SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1")
-        .all() as Array<{ id: number }>;
-      for (const sa of superAdmins) {
-        createNotification(
-          db,
-          sa.id,
+      if (permanent) {
+        if (req.user!.role !== 'super_admin') {
+          res.status(403).json({ error: 'Only Super Admin can permanently purge tasks from Trash.' });
+          return;
+        }
+        const attachments = await db.queryAll<{ stored_name: string }>(
+          'SELECT stored_name FROM task_attachments WHERE task_id = ?',
           taskId,
-          'Task Moved to Trash',
-          `${req.user!.name} deleted "${existing.title}". You can inspect or restore it from Trash.`,
+        );
+        for (const att of attachments) {
+          fs.rmSync(resolveSafeUploadPath(uploadDir, att.stored_name), { force: true });
+        }
+        await db.execute('DELETE FROM tasks WHERE id = ?', taskId);
+        await recordAudit(db, req.user!.id, 'task', taskId, 'task_purged', { title: existing.title });
+        res.json({ deleted: true, permanent: true });
+        return;
+      }
+
+      if (existing.deleted_at !== null) {
+        res.status(400).json({ error: 'Task is already in Trash.' });
+        return;
+      }
+
+      const now = nowIso();
+      await db.execute(
+        'UPDATE tasks SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?',
+        now,
+        req.user!.id,
+        now,
+        taskId,
+      );
+
+      await recordAudit(db, req.user!.id, 'task', taskId, 'task_deleted', { title: existing.title });
+
+      if (req.user!.role !== 'super_admin') {
+        const superAdmins = await db.queryAll<{ id: number }>(
+          "SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1",
+        );
+        for (const sa of superAdmins) {
+          await createNotification(
+            db,
+            sa.id,
+            taskId,
+            'Task Moved to Trash',
+            `${req.user!.name} deleted "${existing.title}". You can inspect or restore it from Trash.`,
+          );
+        }
+      }
+
+      res.json({ deleted: true, permanent: false });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/:id/restore', requireSuperAdmin, async (req, res, next) => {
+    try {
+      const taskId = Number(req.params.id);
+      const existing = await db.queryOne<TaskRow>('SELECT * FROM tasks WHERE id = ?', taskId);
+      if (!existing || existing.deleted_at === null) {
+        res.status(404).json({ error: 'Deleted task not found in Trash.' });
+        return;
+      }
+
+      await db.execute(
+        'UPDATE tasks SET deleted_at = NULL, deleted_by = NULL, updated_at = ? WHERE id = ?',
+        nowIso(),
+        taskId,
+      );
+      await recordAudit(db, req.user!.id, 'task', taskId, 'task_restored', { title: existing.title });
+
+      res.json({ task: formatTaskDto(await getEnrichedTask(taskId)) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:id/attachments/:attachmentId/download', async (req, res, next) => {
+    try {
+      const taskId = Number(req.params.id);
+      const attachmentId = Number(req.params.attachmentId);
+
+      const task = await db.queryOne<TaskRow>('SELECT * FROM tasks WHERE id = ?', taskId);
+      if (!task || !canAccessTask(req.user!, task)) {
+        res.status(403).json({ error: 'Access denied for this task attachment.' });
+        return;
+      }
+
+      const attachment = await db.queryOne<AttachmentRow>(
+        'SELECT * FROM task_attachments WHERE id = ? AND task_id = ?',
+        attachmentId,
+        taskId,
+      );
+      if (!attachment) {
+        res.status(404).json({ error: 'Attachment not found.' });
+        return;
+      }
+
+      const diskPath = resolveSafeUploadPath(uploadDir, attachment.stored_name);
+      if (!fs.existsSync(diskPath)) {
+        res.status(404).json({ error: 'Attachment file missing on server.' });
+        return;
+      }
+
+      res.download(diskPath, attachment.original_name);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/:id/comments', async (req, res, next) => {
+    try {
+      const taskId = Number(req.params.id);
+      const body = String(req.body?.body ?? '').trim();
+      if (!body) {
+        res.status(400).json({ error: 'Comment text is required.' });
+        return;
+      }
+
+      const task = await db.queryOne<TaskRow>(
+        'SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL',
+        taskId,
+      );
+      if (!task || !canAccessTask(req.user!, task)) {
+        res.status(404).json({ error: 'Active task not found.' });
+        return;
+      }
+
+      const now = nowIso();
+      const inserted = await db.execute(
+        'INSERT INTO task_comments (task_id, user_id, body, created_at) VALUES (?, ?, ?, ?)',
+        taskId,
+        req.user!.id,
+        body,
+        now,
+      );
+
+      const targets = new Set<number>();
+      if (task.created_by !== req.user!.id) targets.add(task.created_by);
+      if (task.assigned_to && task.assigned_to !== req.user!.id) targets.add(task.assigned_to);
+      for (const targetId of targets) {
+        await createNotification(
+          db,
+          targetId,
+          taskId,
+          'New Task Comment',
+          `${req.user!.name} commented on "${task.title}": ${body.slice(0, 80)}`,
         );
       }
+
+      res.status(201).json({
+        comment: {
+          id: Number(inserted.lastInsertRowid),
+          taskId,
+          userId: req.user!.id,
+          authorName: req.user!.name,
+          authorRole: req.user!.role,
+          body,
+          createdAt: now,
+        },
+      });
+    } catch (err) {
+      next(err);
     }
-
-    res.json({ deleted: true, permanent: false });
-  });
-
-  router.post('/:id/restore', requireSuperAdmin, (req, res) => {
-    const taskId = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as TaskRow | undefined;
-    if (!existing || existing.deleted_at === null) {
-      res.status(404).json({ error: 'Deleted task not found in Trash.' });
-      return;
-    }
-
-    db.prepare('UPDATE tasks SET deleted_at = NULL, deleted_by = NULL, updated_at = ? WHERE id = ?').run(
-      nowIso(),
-      taskId,
-    );
-    recordAudit(db, req.user!.id, 'task', taskId, 'task_restored', { title: existing.title });
-
-    res.json({ task: formatTaskDto(getEnrichedTask(taskId)) });
-  });
-
-  router.get('/:id/attachments/:attachmentId/download', (req, res) => {
-    const taskId = Number(req.params.id);
-    const attachmentId = Number(req.params.attachmentId);
-
-    const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as TaskRow | undefined;
-    if (!task || !canAccessTask(req.user!, task)) {
-      res.status(403).json({ error: 'Access denied for this task attachment.' });
-      return;
-    }
-
-    const attachment = db
-      .prepare('SELECT * FROM task_attachments WHERE id = ? AND task_id = ?')
-      .get(attachmentId, taskId) as AttachmentRow | undefined;
-    if (!attachment) {
-      res.status(404).json({ error: 'Attachment not found.' });
-      return;
-    }
-
-    const diskPath = resolveSafeUploadPath(uploadDir, attachment.stored_name);
-    if (!fs.existsSync(diskPath)) {
-      res.status(404).json({ error: 'Attachment file missing on server.' });
-      return;
-    }
-
-    res.download(diskPath, attachment.original_name);
-  });
-
-  router.post('/:id/comments', (req, res) => {
-    const taskId = Number(req.params.id);
-    const body = String(req.body?.body ?? '').trim();
-    if (!body) {
-      res.status(400).json({ error: 'Comment text is required.' });
-      return;
-    }
-
-    const task = db.prepare('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL').get(taskId) as
-      | TaskRow
-      | undefined;
-    if (!task || !canAccessTask(req.user!, task)) {
-      res.status(404).json({ error: 'Active task not found.' });
-      return;
-    }
-
-    const now = nowIso();
-    const inserted = db
-      .prepare('INSERT INTO task_comments (task_id, user_id, body, created_at) VALUES (?, ?, ?, ?)')
-      .run(taskId, req.user!.id, body, now);
-
-    const targets = new Set<number>();
-    if (task.created_by !== req.user!.id) targets.add(task.created_by);
-    if (task.assigned_to && task.assigned_to !== req.user!.id) targets.add(task.assigned_to);
-    for (const targetId of targets) {
-      createNotification(
-        db,
-        targetId,
-        taskId,
-        'New Task Comment',
-        `${req.user!.name} commented on "${task.title}": ${body.slice(0, 80)}`,
-      );
-    }
-
-    res.status(201).json({
-      comment: {
-        id: Number(inserted.lastInsertRowid),
-        taskId,
-        userId: req.user!.id,
-        authorName: req.user!.name,
-        authorRole: req.user!.role,
-        body,
-        createdAt: now,
-      },
-    });
   });
 
   return router;

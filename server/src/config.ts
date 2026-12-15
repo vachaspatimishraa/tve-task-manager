@@ -19,6 +19,8 @@ export const config = {
     .map((s) => s.trim())
     .filter(Boolean),
   dbPath: process.env.DB_PATH ?? path.join(serverRoot, 'data', 'vinay_tasks.db'),
+  databaseUrl: process.env.DATABASE_URL ?? '',
+  databaseSsl: (process.env.DATABASE_SSL ?? 'auto') as 'auto' | 'true' | 'false' | 'no-verify',
   uploadDir: process.env.UPLOAD_DIR ?? path.join(serverRoot, 'uploads'),
   otpMode: (process.env.OTP_MODE ?? 'live') as 'sandbox' | 'live',
   emailDeliveryMode: (process.env.EMAIL_DELIVERY_MODE ?? 'smtp') as 'auto' | 'smtp' | 'sandbox',
@@ -55,5 +57,8 @@ export function assertProductionConfig(): void {
   }
   if (config.corsOrigins.length === 0) {
     throw new Error('SECURITY: CORS_ORIGINS must be explicitly configured in production.');
+  }
+  if (config.otpMode === 'sandbox' || config.emailDeliveryMode === 'sandbox') {
+    throw new Error('SECURITY: OTP_MODE and EMAIL_DELIVERY_MODE cannot be sandbox in production.');
   }
 }

@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
-import { DatabaseSync } from 'node:sqlite';
 import { config } from '../config.js';
 import { normalizeEmail, normalizePhone, nowIso } from '../utils/validators.js';
+import { DbClient } from './client.js';
 
 const DEFAULT_CATEGORIES = [
   'Sales',
@@ -22,11 +22,11 @@ export interface SeedOptions {
 }
 
 /** Seeds the bootstrap Super Admin account and default Vinay Enterprises categories. */
-export function seedDefaults(db: DatabaseSync, options: SeedOptions = {}): void {
+export async function seedDefaults(db: DbClient, options: SeedOptions = {}): Promise<void> {
   const now = nowIso();
-  const existingSuperAdmin = db
-    .prepare("SELECT id FROM users WHERE role = 'super_admin' LIMIT 1")
-    .get() as { id: number } | undefined;
+  const existingSuperAdmin = await db.queryOne<{ id: number }>(
+    "SELECT id FROM users WHERE role = 'super_admin' LIMIT 1",
+  );
 
   if (!existingSuperAdmin) {
     const email = normalizeEmail(options.superAdminEmail ?? config.superAdmin.email);
@@ -35,20 +35,32 @@ export function seedDefaults(db: DatabaseSync, options: SeedOptions = {}): void 
     const name = options.superAdminName ?? config.superAdmin.name;
     const passwordHash = bcrypt.hashSync(password, 10);
 
-    db.prepare(`
+    await db.execute(
+      `
       INSERT INTO users (
         name, email, phone, password_hash, auth_provider, role, department,
         can_add_task, can_assign_task, email_verified, phone_verified,
         is_active, must_change_password, created_at, updated_at
       ) VALUES (?, ?, ?, ?, 'local', 'super_admin', 'Executive', 1, 1, 1, 1, 1, 1, ?, ?)
-    `).run(name, email, phone, passwordHash, now, now);
+      `,
+      name,
+      email,
+      phone,
+      passwordHash,
+      now,
+      now,
+    );
   }
 
-  const insertCat = db.prepare(`
-    INSERT OR IGNORE INTO categories (name, is_default, created_at)
-    VALUES (?, 1, ?)
-  `);
   for (const catName of DEFAULT_CATEGORIES) {
-    insertCat.run(catName, now);
+    await db.execute(
+      `
+      INSERT INTO categories (name, is_default, created_at)
+      VALUES (?, 1, ?)
+      ON CONFLICT DO NOTHING
+      `,
+      catName,
+      now,
+    );
   }
 }
