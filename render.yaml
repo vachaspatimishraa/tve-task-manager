@@ -2,7 +2,7 @@ services:
   - type: web
     name: tve-task-manager-api
     runtime: docker
-    plan: starter
+    plan: free
     rootDir: server
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
